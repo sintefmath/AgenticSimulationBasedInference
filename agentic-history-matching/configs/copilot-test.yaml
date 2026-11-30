@@ -1,0 +1,6 @@
+output: ../runs/copilot-test-01
+model: copilot-cli:auto
+realizations: 20
+seed: 7
+max_evaluations: 3
+max_model_calls: 6
