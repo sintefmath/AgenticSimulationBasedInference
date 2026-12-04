@@ -7,7 +7,8 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.special import expit, logit
 
-from pressure_case import PressureCase
+from fixed_wells.pressure_case import PressureCase
+from numerical.evaluation import summarize_parameters
 
 MILLIDARCY_M2 = 9.869233e-16
 # Fixed Gaussian priors in log/logit parameter space.
@@ -137,6 +138,18 @@ def decode_parameters(family: Family, parameters: NDArray[np.float64]) -> NDArra
             "converted band/background ratio rounded to 0 or 1; it must be strictly between them"
         )
     return np.vstack((background, ratio))
+
+
+def parameter_summary(
+    family: Family, parameters: NDArray[np.float64]
+) -> dict[str, dict[str, float]]:
+    """Summarize the posterior in physical units, deriving band permeability per realization."""
+    physical = decode_parameters(family, parameters)
+    rows = {"background_md": physical[0]}
+    if family != Family.HOMOGENEOUS:
+        rows["band_ratio"] = physical[1]
+        rows["band_md"] = physical[0] * physical[1]
+    return summarize_parameters(rows)
 
 
 def permeability_field(
