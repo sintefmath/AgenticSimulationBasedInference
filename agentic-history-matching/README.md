@@ -128,7 +128,7 @@ The agent has two tools:
 - `evaluate_hypothesis`: validate, fit, and score one candidate before returning completed results.
 - `finish_search`: freeze an `adequate`, `inadequate`, or `uncertain` outcome. An `adequate` claim must pass the numerical error check below; `uncertain` allows insufficient evidence or budget.
 
-The **hypothesis grammar**, the allowed format for model-structure proposals, permits homogeneous permeability or **one** low-permeability band. The LLM chooses orientation, center, and width. For example:
+The controller evaluates the homogeneous baseline before the LLM runs. The **hypothesis grammar** for `evaluate_hypothesis` permits **one** low-permeability band per proposal. The LLM chooses its orientation, center, and width. For example:
 
 ```json
 {

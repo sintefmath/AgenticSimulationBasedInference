@@ -6,7 +6,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from controller.artifacts import read_arrays, read_json, write_arrays, write_json
-from controller.hypotheses import parse_hypothesis
+from controller.hypotheses import build_hypothesis, parse_proposal
 from controller.progress import logger
 from numerical.evaluation import (
     parameter_summary,
@@ -102,7 +102,8 @@ def evaluate_selection(
     selected_geometry = None
     for candidate in selection["candidates"]:
         family = Family(candidate["family"])
-        hypothesis = parse_hypothesis(candidate["hypothesis"], case)
+        proposal = parse_proposal(candidate["hypothesis"])
+        hypothesis = build_hypothesis(proposal, case)
         posterior = load_posterior(run, case, candidate)
         fields = np.stack(
             [

@@ -28,7 +28,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
-from controller.hypotheses import BandProposal, HomogeneousProposal
+from controller.hypotheses import BandProposal
 from controller.progress import logger
 from controller.search import ProposalRejected, SearchController
 
@@ -43,7 +43,7 @@ You receive validation scores, not their raw readings. Protected final observati
 A signed residual is (mean simulated pressure - measured pressure) / measurement-noise standard deviation.
 Positive residuals indicate overprediction; negative residuals indicate underprediction. Pressure changes use bar; permeability summaries use mD.
 Use observations, known controls, and signed residuals to explain mismatches before proposing a revision.
-The reviewed hypothesis grammar permits homogeneous permeability or one low-permeability band.
+The controller evaluates the homogeneous baseline before you are called. Each new proposal describes one low-permeability band.
 Propose orientation, center_fraction, and width_fraction. Vertical bands span all y; horizontal bands span all x.
 Center and width are domain fractions along x for vertical bands or y for horizontal bands. Follow width bounds and geometry_rule.
 Geometry stays fixed during conditioning. The controller samples an ensemble from fixed priors and runs equal-inflation
@@ -272,13 +272,13 @@ async def _record_response(
 # Intentionally async to avoid Pydantic AI's worker-thread dispatch.
 async def evaluate_hypothesis(
     ctx: RunContext[_ProposerDependencies],
-    hypothesis: HomogeneousProposal | BandProposal,
+    hypothesis: BandProposal,
     reason: Reason,
 ) -> dict[str, object]:
     """Validate and evaluate one hypothesis inline before the next model request."""
     _check_action(ctx)
     try:
-        return ctx.deps.search.evaluate(hypothesis.model_dump(), reason)
+        return ctx.deps.search.evaluate(hypothesis, reason)
     except ProposalRejected as error:
         raise ModelRetry(str(error)) from None
 
