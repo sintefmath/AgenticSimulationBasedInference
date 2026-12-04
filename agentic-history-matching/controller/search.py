@@ -6,7 +6,7 @@ from pathlib import Path
 from controller.artifacts import write_json
 from controller.candidate import NUMBER_OF_ITERATIONS, condition_candidate
 from controller.experiment import load_observations
-from controller.hypotheses import band_width_bounds, parse_hypothesis
+from controller.hypotheses import band_width_bounds, build_hypothesis, parse_proposal
 from controller.local import LocalExecutor
 from controller.progress import ProgressSection, logger
 from numerical.pressure import PressureModel
@@ -71,7 +71,8 @@ class SearchController:
         Proposal rejections are correctable; numerical and host failures propagate unchanged.
         """
         try:
-            hypothesis = parse_hypothesis(specification, self.case)
+            proposal = parse_proposal(specification)
+            hypothesis = build_hypothesis(proposal, self.case)
             identifier = hypothesis.identifier(self.case)
             existing = self._evaluations.get(identifier)
             if existing is None and len(self._evaluations) >= self.max_evaluations:
@@ -248,7 +249,7 @@ class SearchController:
             "times_hours": (self.case.observation_times_s[: values.shape[0]] / 3600).tolist(),
             "observed_pressure_change_bar": self.case.pressure_change_bar(values).tolist(),
             "hypothesis_grammar": {
-                "kinds": ["homogeneous", "band"],
+                "kinds": ["band"],
                 "orientations": ["vertical", "horizontal"],
                 "band_width_bounds": list(band_width_bounds(self.case)),
                 "geometry_rule": (
