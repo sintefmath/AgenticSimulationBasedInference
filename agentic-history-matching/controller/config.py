@@ -9,7 +9,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    ValidationInfo,
     field_validator,
 )
 
@@ -19,7 +18,7 @@ class RunConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", validate_default=True)
 
-    output: Path
+    output: Path | None = None
     model: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
     realizations: int = Field(default=50, strict=True, ge=2)
     seed: int = Field(default=7, strict=True, ge=0)
@@ -33,11 +32,6 @@ class RunConfig(BaseModel):
             raise ValueError("output must be a non-empty path")
         return value
 
-    @field_validator("output")
-    @classmethod
-    def _resolve_output(cls, value: Path, info: ValidationInfo) -> Path:
-        return (info.context["config_directory"] / value).resolve()
-
 
 def load_config(path: Path) -> RunConfig:
     """Validate settings and resolve output relative to the config file.
@@ -49,4 +43,8 @@ def load_config(path: Path) -> RunConfig:
     """
     with path.open(encoding="utf-8") as stream:
         value = yaml.safe_load(stream)
-    return RunConfig.model_validate(value, context={"config_directory": path.resolve().parent})
+    config = RunConfig.model_validate(value)
+    if config.output is not None:
+        output = (path.resolve().parent / config.output).resolve()
+        config = config.model_copy(update={"output": output})
+    return config

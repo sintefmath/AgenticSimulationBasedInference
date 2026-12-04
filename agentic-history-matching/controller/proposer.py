@@ -2,7 +2,8 @@
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Literal, TextIO
+from io import StringIO
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import AfterValidator, Field, StrictStr
@@ -30,7 +31,7 @@ from pydantic_ai.usage import UsageLimits
 
 from controller.hypotheses import BandProposal
 from controller.progress import logger
-from controller.search import ProposalRejected, SearchController
+from controller.search import FrozenSelection, ProposalRejected, SearchController
 
 SYSTEM_PROMPT = """You propose geological hypotheses for a pressure-diffusion inverse problem.
 Permeability measures how easily fluid flows; the initial hypothesis is homogeneous, with the same permeability in every cell.
@@ -72,22 +73,17 @@ type Reason = Annotated[StrictStr, Field(min_length=1), AfterValidator(_nonempty
 @dataclass
 class _ProposerDependencies:
     search: SearchController
-    transcript: TextIO
+    transcript: StringIO
     turns: int = 0
     model_call_id: str = ""
     action: ToolCallPart | None = None
 
 
-def run_agent_search(search: SearchController, model: str) -> None:
-    """Evaluate the baseline, then run bounded model turns and evaluations sequentially."""
+def run_agent_search(search: SearchController, model: str) -> tuple[FrozenSelection, str]:
+    """Evaluate the baseline and return the frozen selection and audit transcript to the host."""
     search.evaluate({"kind": "homogeneous"}, "Predeclared initial homogeneous hypothesis")
-    directory = search.output / "proposer"
-    directory.mkdir(exist_ok=False)
     stop_reason, stop_detail = "finished", "Model froze the search decision"
-    with (
-        (directory / "messages.jsonl").open("x", encoding="utf-8") as transcript,
-        capture_run_messages() as history,
-    ):
+    with StringIO() as transcript, capture_run_messages() as history:
         deps = _ProposerDependencies(search, transcript)
         try:
             agent = Agent[_ProposerDependencies, dict[str, object]](
@@ -153,15 +149,16 @@ def run_agent_search(search: SearchController, model: str) -> None:
             raise RuntimeError(
                 "Model returned invalid output; raw provider error omitted"
             ) from None
-        finally:
-            _record(transcript, "messages", messages=_audit_messages(history))
+        _record(transcript, "messages", messages=_audit_messages(history))
         snapshot = search.snapshot()
         if not snapshot["closed"]:
             snapshot = search.finish("uncertain", "Host stopped at its model-request limit")
         _record(transcript, "stop", reason=stop_reason, detail=stop_detail)
         _record(transcript, "search", search=snapshot)
+        audit_log = transcript.getvalue()
     if stop_reason != "finished":
         logger.warning("Proposer stopped: %s", stop_detail)
+    return search.selection, audit_log
 
 
 def _model_settings(ctx: RunContext[_ProposerDependencies]) -> ModelSettings:
@@ -350,8 +347,7 @@ def _audit_messages(messages: list[ModelMessage]) -> object:
     )
 
 
-def _record(transcript: TextIO, event: str, **fields: object) -> None:
+def _record(transcript: StringIO, event: str, **fields: object) -> None:
     transcript.write(
         json.dumps({"schema_version": 3, "event": event, **fields}, allow_nan=False) + "\n"
     )
-    transcript.flush()
