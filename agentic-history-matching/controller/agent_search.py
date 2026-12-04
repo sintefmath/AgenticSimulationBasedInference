@@ -1,9 +1,13 @@
-"""Initialize the baseline and host a bounded Pydantic AI search through SearchController."""
+"""Run and audit the bounded Pydantic AI search shared by both experiments.
+
+The separation of structure proposals from numerical fitting is adapted from
+Murphy (2026), Section 3 and Appendix A.3: https://arxiv.org/html/2608.09696v5#S3
+"""
 
 import json
 from dataclasses import dataclass
 from io import StringIO
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 from uuid import uuid4
 
 from pydantic import AfterValidator, Field, StrictStr
@@ -24,39 +28,13 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
 )
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolFuncContext
 from pydantic_ai.usage import UsageLimits
 
-from controller.hypotheses import BandProposal
 from controller.progress import logger
-from controller.search import FrozenSelection, ProposalRejected, SearchController
-
-SYSTEM_PROMPT = """You propose geological hypotheses for a pressure-diffusion inverse problem.
-Permeability measures how easily fluid flows; the initial hypothesis is homogeneous, with the same permeability in every cell.
-It may be adequate, inadequate, or uncertain.
-"Public evidence" means information released to you, not information published online.
-You receive conditioning observations with sample times, well locations, and known well controls.
-Pressure gauges are colocated with wells; observations follow the listed well order. Positive rates inject fluid; negative rates produce it.
-Conditioning observations fit parameters; validation observations only score forecasts.
-You receive validation scores, not their raw readings. Protected final observations and generating truth stay hidden.
-A signed residual is (mean simulated pressure - measured pressure) / measurement-noise standard deviation.
-Positive residuals indicate overprediction; negative residuals indicate underprediction. Pressure changes use bar; permeability summaries use mD.
-Use observations, known controls, and signed residuals to explain mismatches before proposing a revision.
-The controller evaluates the homogeneous baseline before you are called. Each new proposal describes one low-permeability band.
-Propose orientation, center_fraction, and width_fraction. Vertical bands span all y; horizontal bands span all x.
-Center and width are domain fractions along x for vertical bands or y for horizontal bands. Follow width bounds and geometry_rule.
-Geometry stays fixed during conditioning. The controller samples an ensemble from fixed priors and runs equal-inflation
-ES-MDA updates (Ensemble Smoother with Multiple Data Assimilation), fitting background permeability and contrast (band/background ratio).
-Do not change solver, priors, likelihood, observation error, conditioning cutoffs, or scoring.
-Validation ranks predictive ensembles by CRPS (continuous ranked probability score); lower is better.
-The adequacy gate requires both conditioning and validation RMSE <= 2 declared observation standard deviations.
-Adequacy is not proof of geological truth; retain uncertainty when evidence is insufficient.
-You have no filesystem, shell, Python, protected observations, truth labels, or truth-generation code.
-Request exactly one action per turn: evaluate_hypothesis or finish_search. Explain the evidence for it.
-Avoid equivalent repeats with the same orientation and covered cells. Use remaining budgets and adequacy diagnostics to decide when to stop.
-If no supported hypothesis is adequate, finish as inadequate or uncertain rather than declaring the least-bad model true."""  # noqa: E501
 
 MAX_OUTPUT_TOKENS = 1024
 
@@ -70,28 +48,47 @@ def _nonempty_reason(value: str) -> str:
 type Reason = Annotated[StrictStr, Field(min_length=1), AfterValidator(_nonempty_reason)]
 
 
+class _Search(Protocol):
+    max_model_calls: int
+
+    def evaluate(self, specification: object, reason: str) -> dict[str, object]: ...
+
+    def snapshot(self) -> dict[str, object]: ...
+
+    def record_model_call(self, call_id: str, provider: str, model: str) -> None: ...
+
+    def finish(self, outcome: str, reason: str) -> dict[str, object]: ...
+
+
 @dataclass
-class _ProposerDependencies:
-    search: SearchController
+class ProposerDependencies:
+    search: _Search
     transcript: StringIO
+    instructions: str
     turns: int = 0
     model_call_id: str = ""
     action: ToolCallPart | None = None
 
 
-def run_agent_search(search: SearchController, model: str) -> tuple[FrozenSelection, str]:
-    """Evaluate the baseline and return the frozen selection and audit transcript to the host."""
-    search.evaluate({"kind": "homogeneous"}, "Predeclared initial homogeneous hypothesis")
+async def run_proposer(
+    search: _Search,
+    model: Model,
+    *,
+    instructions: str,
+    evidence: dict[str, object],
+    evaluate_hypothesis: ToolFuncContext[ProposerDependencies],
+) -> str:
+    """Run the proposer after the baseline evaluation and return its transcript."""
+    if not isinstance(model, Model):
+        raise TypeError("model must be a Pydantic AI Model instance")
+
     stop_reason, stop_detail = "finished", "Model froze the search decision"
     with StringIO() as transcript, capture_run_messages() as history:
-        deps = _ProposerDependencies(search, transcript)
+        deps = ProposerDependencies(search, transcript, instructions)
         try:
-            agent = Agent[_ProposerDependencies, dict[str, object]](
-                model,
-                # Let Pydantic AI create the HTTP client during the run and close it afterward.
-                defer_model_check=True,
-                deps_type=_ProposerDependencies,
-                instructions=SYSTEM_PROMPT,
+            agent = Agent[ProposerDependencies, dict[str, object]](
+                deps_type=ProposerDependencies,
+                instructions=instructions,
                 capabilities=[
                     Hooks(
                         before_run=_record_session,
@@ -128,19 +125,11 @@ def run_agent_search(search: SearchController, model: str) -> tuple[FrozenSelect
                 end_strategy="early",
             )
             agent.instrument = False
-            logger.info("Configuring model provider for %s", model)
-            agent.run_sync(
-                "Public evidence and completed evaluations:\n"
-                + json.dumps(
-                    {
-                        "evidence": search.public_evidence(),
-                        "evaluations": search.snapshot()["evaluations"],
-                    },
-                    allow_nan=False,
-                ),
-                deps=deps,
-                usage_limits=UsageLimits(request_limit=search.max_model_calls),
+            prompt = "Public evidence and completed evaluations:\n" + json.dumps(
+                evidence, allow_nan=False
             )
+            limits = UsageLimits(request_limit=search.max_model_calls)
+            await agent.run(prompt, model=model, deps=deps, usage_limits=limits)
         except UsageLimitExceeded:
             stop_reason, stop_detail = "request_limit", "Proposer reached its model-request limit"
         except ModelAPIError as error:
@@ -158,10 +147,10 @@ def run_agent_search(search: SearchController, model: str) -> tuple[FrozenSelect
         audit_log = transcript.getvalue()
     if stop_reason != "finished":
         logger.warning("Proposer stopped: %s", stop_detail)
-    return search.selection, audit_log
+    return audit_log
 
 
-def _model_settings(ctx: RunContext[_ProposerDependencies]) -> ModelSettings:
+def _model_settings(ctx: RunContext[ProposerDependencies]) -> ModelSettings:
     settings: ModelSettings = {
         "max_tokens": MAX_OUTPUT_TOKENS,
         "max_retries": 0,
@@ -177,7 +166,7 @@ def _model_settings(ctx: RunContext[_ProposerDependencies]) -> ModelSettings:
     return settings
 
 
-async def _record_session(ctx: RunContext[_ProposerDependencies]) -> None:
+async def _record_session(ctx: RunContext[ProposerDependencies]) -> None:
     model = ctx.model
     _record(
         ctx.deps.transcript,
@@ -190,13 +179,13 @@ async def _record_session(ctx: RunContext[_ProposerDependencies]) -> None:
             "configured_model": model.model_id,
             "context_limit": model.context_window,
         },
-        instructions=SYSTEM_PROMPT,
+        instructions=ctx.deps.instructions,
     )
     logger.info("Model provider ready")
 
 
 async def _prepare_turn(
-    ctx: RunContext[_ProposerDependencies], request: ModelRequestContext
+    ctx: RunContext[ProposerDependencies], request: ModelRequestContext
 ) -> ModelRequestContext:
     snapshot = ctx.deps.search.snapshot()
     # Evidence and completed results are already in history; append only current status.
@@ -211,7 +200,7 @@ async def _prepare_turn(
 
 
 async def _record_request(
-    ctx: RunContext[_ProposerDependencies], request: ModelRequestContext
+    ctx: RunContext[ProposerDependencies], request: ModelRequestContext
 ) -> ModelRequestContext:
     """Account for the prepared request and record metadata without copying its history."""
     deps = ctx.deps
@@ -240,7 +229,7 @@ async def _record_request(
 
 
 async def _record_response(
-    ctx: RunContext[_ProposerDependencies],
+    ctx: RunContext[ProposerDependencies],
     *,
     request_context: ModelRequestContext,  # Required by the hook's keyword-based signature.
     response: ModelResponse,
@@ -266,27 +255,13 @@ async def _record_response(
     return response
 
 
-# Intentionally async to avoid Pydantic AI's worker-thread dispatch.
-async def evaluate_hypothesis(
-    ctx: RunContext[_ProposerDependencies],
-    hypothesis: BandProposal,
-    reason: Reason,
-) -> dict[str, object]:
-    """Validate and evaluate one hypothesis inline before the next model request."""
-    _check_action(ctx)
-    try:
-        return ctx.deps.search.evaluate(hypothesis, reason)
-    except ProposalRejected as error:
-        raise ModelRetry(str(error)) from None
-
-
 async def finish_search(
-    ctx: RunContext[_ProposerDependencies],
+    ctx: RunContext[ProposerDependencies],
     outcome: Literal["adequate", "inadequate", "uncertain"],
     reason: Reason,
 ) -> dict[str, object]:
     """Freeze selection before protected evaluation. The controller checks adequate claims against conditioning and validation error thresholds."""  # noqa: E501
-    _check_action(ctx)
+    check_action(ctx)
     try:
         return ctx.deps.search.finish(outcome, reason)
     except ValueError as error:
@@ -297,7 +272,7 @@ def _require_action(_text: str) -> dict[str, object]:
     raise ModelRetry("No tool action received. Choose evaluate_hypothesis or finish_search.")
 
 
-def _check_action(ctx: RunContext[_ProposerDependencies]) -> None:
+def check_action(ctx: RunContext[ProposerDependencies]) -> None:
     # A provider may ignore parallel_tool_calls=False; only the first requested action is eligible.
     action = ctx.deps.action
     if (

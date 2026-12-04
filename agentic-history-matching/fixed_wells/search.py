@@ -6,12 +6,12 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from controller.candidate import NUMBER_OF_ITERATIONS, CandidateFit, condition_candidate
-from controller.hypotheses import band_width_bounds, build_hypothesis, parse_proposal
-from controller.local import LocalExecutor
 from controller.progress import ProgressSection, logger
+from fixed_wells.candidate import NUMBER_OF_ITERATIONS, CandidateFit, condition_candidate
+from fixed_wells.hypotheses import band_width_bounds, build_hypothesis
+from fixed_wells.local import LocalExecutor
+from fixed_wells.pressure_case import PressureCase
 from numerical.pressure import PressureModel
-from pressure_case import PressureCase
 
 
 class ProposalRejected(ValueError):
@@ -80,8 +80,7 @@ class SearchController:
         if self._selection is not None:
             raise ProposalRejected("search is already closed")
         try:
-            proposal = parse_proposal(specification)
-            hypothesis = build_hypothesis(proposal, self.case)
+            hypothesis = build_hypothesis(specification, self.case)
             identifier = hypothesis.identifier(self.case)
             existing = self._evaluations.get(identifier)
             if existing is None and len(self._evaluations) >= self.max_evaluations:

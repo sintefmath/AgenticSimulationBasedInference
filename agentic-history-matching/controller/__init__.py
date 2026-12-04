@@ -1,1 +1,1 @@
-"""Generate measurements, run the agent, fit hypotheses, and grade the frozen selection."""
+"""Share the agent search, artifact writing, and CLI progress across experiments."""

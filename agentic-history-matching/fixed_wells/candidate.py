@@ -1,7 +1,9 @@
 """Condition one reviewed hypothesis and expose public scores and residual diagnostics.
 
 ES-MDA (Ensemble Smoother with Multiple Data Assimilation) fits the parameters using
-conditioning residuals and sampled observation-error perturbations.
+conditioning residuals and sampled observation-error perturbations. The
+``iterative_ensemble_smoother`` implementation follows Emerick and Reynolds (2013):
+https://doi.org/10.1016/j.cageo.2012.03.011
 """
 
 from dataclasses import dataclass
@@ -12,17 +14,16 @@ import numpy as np
 from iterative_ensemble_smoother import ESMDA
 from numpy.typing import NDArray
 
-from controller.hypotheses import Hypothesis
-from controller.local import LocalExecutor
 from controller.progress import logger
+from fixed_wells.geology import parameter_summary, prior_specification, sample_prior
+from fixed_wells.hypotheses import Hypothesis
+from fixed_wells.local import LocalExecutor
+from fixed_wells.pressure_case import Phase, PressureCase
 from numerical.evaluation import (
     conditioning_rmse,
-    parameter_summary,
     predictive_ensemble,
     predictive_scores,
 )
-from numerical.geology import prior_specification, sample_prior
-from pressure_case import Phase, PressureCase
 
 NUMBER_OF_ITERATIONS = 4
 
