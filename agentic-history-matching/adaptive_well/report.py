@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from numerical.geology import MILLIDARCY_M2, BandGeometry, Family
-from pressure_case import PressureCase
+from adaptive_well.geology import MILLIDARCY_M2, FaultGeometry
+from adaptive_well.pressure_case import PressureCase
 
 if TYPE_CHECKING:
     from matplotlib.artist import Artist
@@ -25,8 +25,8 @@ class CandidateDiagnostics:
     """Describe one completed evaluation and its fitted posterior."""
 
     candidate_id: str
-    family: Family
-    geometry: BandGeometry | None
+    family: str
+    faults: tuple[FaultGeometry, ...]
     permeability_m2: NDArray[np.float64]
     predictions_pa: NDArray[np.float64]
     validation_crps_pa: float
@@ -62,10 +62,11 @@ def diagnostic_pngs(
     times_h = case.observation_times_s / 3600
     shape = (times_h.size, len(case.gauge_ids))
     truth = case.pressure_change_bar(clean_responses_pa.reshape(shape))
+    truth[~case.observation_mask] = np.nan
     observed = case.pressure_change_bar(observations_pa.reshape(shape))
     vmin, vmax = float(truth_field.min()), float(truth_field.max())
-    pressure_min = np.minimum(truth.min(axis=0), observed.min(axis=0))
-    pressure_max = np.maximum(truth.max(axis=0), observed.max(axis=0))
+    pressure_min = np.minimum(np.nanmin(truth, axis=0), np.nanmin(observed, axis=0))
+    pressure_max = np.maximum(np.nanmax(truth, axis=0), np.nanmax(observed, axis=0))
     for candidate in candidates:
         field = np.log10(candidate.permeability_m2 / MILLIDARCY_M2)
         fields[candidate.candidate_id] = field
@@ -75,24 +76,27 @@ def diagnostic_pngs(
         )
         lower, upper = np.quantile(predictions, [0.05, 0.95], axis=2)
         mean = predictions.mean(axis=2)
+        for curve in (lower, upper, mean):
+            curve[~case.observation_mask] = np.nan
         summaries[candidate.candidate_id] = _PressureSummary(mean, lower, upper)
-        pressure_min = np.minimum(pressure_min, np.minimum(lower.min(axis=0), mean.min(axis=0)))
-        pressure_max = np.maximum(pressure_max, np.maximum(upper.max(axis=0), mean.max(axis=0)))
+        pressure_min = np.minimum(pressure_min, np.nanmin(lower, axis=0))
+        pressure_max = np.maximum(pressure_max, np.nanmax(upper, axis=0))
     norm = Normalize(vmin=vmin, vmax=vmax)
     margin = np.maximum((pressure_max - pressure_min) * 0.05, case.observation_std_pa / 1e5)
     page_count = (len(candidates) + CANDIDATES_PER_PAGE - 1) // CANDIDATES_PER_PAGE
+    rows = len(case.gauge_ids) + 1
     for start in range(0, len(candidates), CANDIDATES_PER_PAGE):
         page = candidates[start : start + CANDIDATES_PER_PAGE]
         columns = len(page) + 1
-        figure = Figure(figsize=(4.4 * columns, 15), layout="constrained")
+        figure = Figure(figsize=(4.4 * columns, 3 * rows), layout="constrained")
         canvas = FigureCanvasAgg(figure)
-        axes = figure.subplots(len(case.gauge_ids) + 1, columns, squeeze=False, sharey="row")
+        axes = figure.subplots(rows, columns, squeeze=False, sharey="row")
         image = _plot_field(axes[0, 0], case, truth_field, norm)
         axes[0, 0].set_title("Hidden truth\nReference observations", fontsize=10)
         for column, candidate in enumerate(page, start=1):
             axis = axes[0, column]
             axis.set_title(
-                _candidate_title(candidate, start + column, selected_candidate_id),
+                _candidate_title(candidate, start + column, selected_candidate_id, case),
                 fontsize=10,
                 color="tab:green" if candidate.candidate_id == selected_candidate_id else "black",
             )
@@ -155,18 +159,19 @@ def _plot_field(
     return image
 
 
-def _candidate_title(candidate: CandidateDiagnostics, number: int, selected_id: str) -> str:
-    title = f"{number}: {candidate.family.value.replace('_', ' ')}"
+def _candidate_title(
+    candidate: CandidateDiagnostics, number: int, selected_id: str, case: PressureCase
+) -> str:
+    title = f"{number}: {candidate.family.replace('_', ' ')}"
     if number == 1:
         title += " (baseline)"
     if candidate.candidate_id == selected_id:
         title += " [selected]"
     title += f"\n{candidate.candidate_id}"
-    if candidate.geometry is not None:
-        title += (
-            f"\nCenter {candidate.geometry.center_fraction:.1%}, "
-            f"width {candidate.geometry.width_fraction:.1%}"
-        )
+    for fault in candidate.faults:
+        axis = "x" if fault.orientation == "vertical" else "y"
+        center_m = fault.center_index * case.length_m / case.grid_size
+        title += f"\nCenter {axis} = {center_m:g} m"
     title += f"\nValidation CRPS: {candidate.validation_crps_pa:,.2f} Pa"
     return title
 
@@ -193,7 +198,9 @@ def _plot_pressure(
     axis.plot(times_h, truth[:, gauge], color="black", linestyle="--", label="noise-free truth")
     axis.scatter(times_h, observed[:, gauge], s=10, color="tab:orange", label="observations")
     for time_s, label, style in (
+        (case.monitor_start_s, "monitor installed", ":"),
         (case.conditioning_end_s, "conditioning ends", ":"),
         (case.validation_end_s, "validation ends", "-."),
     ):
-        axis.axvline(time_s / 3600, color="gray", linestyle=style, label=label)
+        if time_s > 0:
+            axis.axvline(time_s / 3600, color="gray", linestyle=style, label=label)

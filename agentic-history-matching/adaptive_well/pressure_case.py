@@ -1,39 +1,19 @@
-"""Define fixed pressure-case geometry, controls, observations, and data cutoffs."""
+"""Define the adaptive experiment's wells, controls, observations, and data cutoffs."""
 
 from dataclasses import dataclass
-from enum import StrEnum
 
 import numpy as np
 from numpy.typing import NDArray
 
+from numerical.observations import Phase as Phase
+from numerical.well_controls import WellControlInterval as WellControlInterval
 
-class Phase(StrEnum):
-    """Separate conditioning, validation, and protected final observations."""
-
-    CONDITIONING = "conditioning"
-    VALIDATION = "validation"
-    FINAL = "final"
+MONITOR_DECISION_TIME_S = 32 * 3600.0
 
 
 @dataclass(frozen=True)
-class WellControlInterval:
-    """Schedule well controls over an interval.
-
-    Parameters
-    ----------
-    start_s, end_s : float
-        Bounds of the half-open interval ``[start_s, end_s)``.
-    multipliers : tuple of float
-        Balanced rate multipliers in west/east/south/north order.
-    """
-
-    start_s: float
-    end_s: float
-    multipliers: tuple[float, float, float, float]
-
-
 class PressureCase:
-    """Describe the fixed pressure experiment in SI units."""
+    """Describe the west-well controls and any passive observation sites in SI units."""
 
     boundary_condition = "zero_flux"
     grid_size = 20
@@ -43,23 +23,21 @@ class PressureCase:
     viscosity_pa_s = 1e-3
     initial_pressure_pa = 2e7
     time_step_s = 3600.0
-    conditioning_end_s = 32 * 3600.0
-    validation_end_s = 48 * 3600.0
-    final_end_s = 64 * 3600.0
     rate_m3_s = 1e-4
     observation_std_pa = 1000.0
+    monitor_fit_end_s = 40 * 3600.0
     well_controls = (
-        WellControlInterval(start_s=0.0, end_s=8 * 3600.0, multipliers=(1.0, -1.0, 0.0, 0.0)),
+        WellControlInterval(start_s=0.0, end_s=8 * 3600.0, multipliers=(1.0,)),
         WellControlInterval(
-            start_s=16 * 3600.0, end_s=24 * 3600.0, multipliers=(0.0, 0.0, 1.0, -1.0)
+            start_s=MONITOR_DECISION_TIME_S, end_s=40 * 3600.0, multipliers=(-0.6,)
         ),
-        WellControlInterval(
-            start_s=32 * 3600.0, end_s=40 * 3600.0, multipliers=(-0.6, 0.6, 0.0, 0.0)
-        ),
-        WellControlInterval(
-            start_s=48 * 3600.0, end_s=56 * 3600.0, multipliers=(0.4, -0.4, -0.8, 0.8)
-        ),
+        WellControlInterval(start_s=48 * 3600.0, end_s=56 * 3600.0, multipliers=(0.4,)),
     )
+    conditioning_end_s: float = MONITOR_DECISION_TIME_S
+    validation_end_s: float = 48 * 3600.0
+    final_end_s: float = 64 * 3600.0
+    monitor_sites: tuple[tuple[float, float], ...] = ()
+    monitor_start_s: float = 0.0
 
     @property
     def conditioning_end_step(self) -> int:
@@ -73,22 +51,24 @@ class PressureCase:
 
     @property
     def well_positions(self) -> NDArray[np.float64]:
-        """Return fractional well coordinates in west/east/south/north observation order."""
-        return np.array([[0.2, 0.25], [0.8, 0.25], [0.25, 0.2], [0.25, 0.8]])
+        """Return fractional coordinates, west well first."""
+        return np.array(((0.2, 0.25), *self.monitor_sites))
 
     @property
     def gauge_ids(self) -> tuple[str, ...]:
-        """Return colocated gauge names in west/east/south/north well order."""
-        return ("west", "east", "south", "north")
+        """Return gauge names in well order."""
+        return ("west", *(f"monitor_{i + 1}" for i in range(len(self.monitor_sites))))
 
     @property
     def rates(self) -> NDArray[np.float64]:
-        """Expand [start, end) controls into balanced per-step rates; gaps have all wells off."""
+        """Expand [start, end) controls into per-step rates; monitors are passive."""
         rates = np.zeros((self.total_steps, len(self.well_positions)), dtype=np.float64)
         for control in self.well_controls:
             start = int(control.start_s / self.time_step_s)
             end = int(control.end_s / self.time_step_s)
-            rates[start:end] = np.asarray(control.multipliers) * self.rate_m3_s
+            rates[start:end, : len(control.multipliers)] = (
+                np.asarray(control.multipliers) * self.rate_m3_s
+            )
         return rates
 
     @property
@@ -112,6 +92,12 @@ class PressureCase:
             ]
         )
 
+    @property
+    def observation_mask(self) -> NDArray[np.bool_]:
+        """Mark pressure samples available after each gauge is installed."""
+        starts = np.array((0.0, *(self.monitor_start_s for _ in self.monitor_sites)))
+        return self.observation_times_s[:, None] > starts
+
     def phase_mask(self, phase: Phase) -> NDArray[np.bool_]:
         """Select observations for the requested phase.
 
@@ -125,14 +111,22 @@ class PressureCase:
         numpy.ndarray
             Mask selecting observations in that phase.
         """
-        times_s = np.repeat(self.observation_times_s, len(self.gauge_ids))
+        times_s = self.observation_times_s
         match phase:
             case Phase.CONDITIONING:
-                return times_s <= self.conditioning_end_s
+                selected = times_s <= self.conditioning_end_s
             case Phase.VALIDATION:
-                return (times_s > self.conditioning_end_s) & (times_s <= self.validation_end_s)
+                selected = (times_s > self.conditioning_end_s) & (times_s <= self.validation_end_s)
             case Phase.FINAL:
-                return times_s > self.validation_end_s
+                selected = times_s > self.validation_end_s
+        return (selected[:, None] & self.observation_mask).ravel()
+
+    def conditioning_matrix(self, values: NDArray[np.float64]) -> np.ma.MaskedArray:
+        """Lay measured conditioning values out by time and gauge, with gaps masked."""
+        measured = self.observation_mask[: self.conditioning_end_step]
+        rows = np.ma.masked_all(measured.shape, dtype=np.float64)
+        rows[measured] = values
+        return rows
 
     def pressure_change_bar(self, pressure_pa: NDArray[np.float64]) -> NDArray[np.float64]:
         """Convert pressure to a change from the initial pressure.
@@ -159,8 +153,14 @@ class PressureCase:
             "viscosity_pa_s": self.viscosity_pa_s,
             "initial_pressure_pa": self.initial_pressure_pa,
             "time_step_s": self.time_step_s,
+            "conditioning_end_s": self.conditioning_end_s,
+            "validation_end_s": self.validation_end_s,
+            "final_end_s": self.final_end_s,
             "rate_m3_s": self.rate_m3_s,
             "observation_std_pa": self.observation_std_pa,
+            "well_positions_fraction": self.well_positions.tolist(),
+            "gauge_ids": list(self.gauge_ids),
+            "monitor_start_s": self.monitor_start_s,
             "well_controls": [
                 {
                     "start_s": control.start_s,

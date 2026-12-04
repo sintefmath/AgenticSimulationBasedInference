@@ -10,7 +10,6 @@ dependencies = [
     "numpy==2.5.4",
     "pydantic==2.14.3",
     "pydantic-ai-slim[openai]==2.69.0",
-    "pyyaml==6.0.3",
     "scipy==1.18.1",
 ]
 
