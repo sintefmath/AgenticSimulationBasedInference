@@ -29,6 +29,8 @@ uv sync --project agentic-history-matching --locked
 uv --directory agentic-history-matching run --locked --env-file .env python -m controller configs/run.yaml
 ```
 
+The experiment runs in memory and prints progress and a final summary to stderr. To save a completed run for offline analysis, uncomment `output` in [`configs/run.yaml`](configs/run.yaml) and choose a new directory. Relative paths are resolved from the YAML file's directory.
+
 ## Fixed hidden geology
 
 ![Top-down map of the 100 m × 100 m reservoir, with a 100 mD background, a full-height 1 mD band spanning x = 60–70 m, and four circle-marked wells (west, east, south, north) with diamond-marked pressure gauges at their centers. Three wells and gauges lie west of the band and one lies east.](assets/reservoir.svg)
@@ -42,7 +44,7 @@ Circles mark wells; diamonds at their centers mark colocated pressure gauges. Id
 
 ## Which measurements can the agent see?
 
-The agent can see the fixed well locations and injection/production schedule, but cannot change them. The true permeability field and parameters are stored under `protected/` with the final observations and are never sent to the proposer.
+The agent can see the fixed well locations and injection/production schedule, but cannot change them. The true permeability field, its parameters, and the final observations are held for the final grader and are never sent to the proposer. When a run is exported, these data are saved under `protected/`.
 
 All four gauges are observed at the end of every one-hour simulation step: 256 observations in total.
 
@@ -104,16 +106,16 @@ Candidate evaluation — SearchController.evaluate(structure), called above:
     Generate fields and simulate conditioning history
     Update parameters with ES-MDA using conditioning observations only
   Forecast full history with the fitted ensemble
-  Save fitted parameters, simulated responses, and noise-added predictions
+  Keep fitted parameters, simulated responses, and noise-added predictions in memory
   Return conditioning RMSE/residuals, validation scores,
          parameter summaries, and the adequacy-check result
 
 Protected assessment — after selection is frozen:
-  Read the frozen selection and saved ensembles from the same run
-  Grade saved final-period forecasts and truth recovery, without refitting or reselection
+  Grade the frozen selection's final-period forecasts and truth recovery,
+  without refitting or reselection
 ```
 
-When search freezes, `search/selection.json` records the validation ranking and selected candidate. `search/run.json` records inference settings, budgets, and the adequacy rule. The proposer transcript, `search/proposer/messages.jsonl`, records the session, stop reason, and final search state.
+An exported run includes the observations and fitted ensembles, `search/selection.json` with the validation ranking and selected candidate, `search/run.json` with the inference settings and budgets, and `search/proposer/messages.jsonl` with the proposer transcript. The final JSON report and diagnostic plots are saved under `protected/evaluation/`.
 
 Only completed candidate evaluations are recorded. Numerical failures abort the experiment rather than leaving failed candidates in the ranking.
 

@@ -1,20 +1,23 @@
 """Render protected post-selection diagnostics with a headless Matplotlib backend."""
 
+from __future__ import annotations
+
 from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
+from typing import TYPE_CHECKING
 
 import numpy as np
-from matplotlib.artist import Artist
-from matplotlib.axes import Axes
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.colors import Normalize
-from matplotlib.figure import Figure
-from matplotlib.image import AxesImage
 from numpy.typing import NDArray
 
 from numerical.geology import MILLIDARCY_M2, BandGeometry, Family
 from pressure_case import PressureCase
+
+if TYPE_CHECKING:
+    from matplotlib.artist import Artist
+    from matplotlib.axes import Axes
+    from matplotlib.colors import Normalize
+    from matplotlib.image import AxesImage
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,10 @@ def diagnostic_pngs(
     selected_candidate_id: str,
 ) -> Iterator[bytes]:
     """Render every evaluation in search order, sharing field and per-gauge scales across pages."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.colors import Normalize
+    from matplotlib.figure import Figure
+
     truth_field = np.log10(truth_field_m2 / MILLIDARCY_M2)
     fields: dict[str, NDArray[np.float64]] = {}
     summaries: dict[str, _PressureSummary] = {}

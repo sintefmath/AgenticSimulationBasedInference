@@ -1,20 +1,30 @@
 """Own sequential hypothesis evaluations, budget accounting, and frozen search decisions."""
 
 from copy import deepcopy
-from pathlib import Path
+from dataclasses import dataclass
 
-from controller.artifacts import write_json
-from controller.candidate import NUMBER_OF_ITERATIONS, condition_candidate
-from controller.experiment import load_observations
+import numpy as np
+from numpy.typing import NDArray
+
+from controller.candidate import NUMBER_OF_ITERATIONS, CandidateFit, condition_candidate
 from controller.hypotheses import band_width_bounds, build_hypothesis, parse_proposal
 from controller.local import LocalExecutor
 from controller.progress import ProgressSection, logger
 from numerical.pressure import PressureModel
-from pressure_case import Phase, PressureCase
+from pressure_case import PressureCase
 
 
 class ProposalRejected(ValueError):
     """Reject a hypothesis before numerical evaluation starts."""
+
+
+@dataclass(frozen=True)
+class FrozenSelection:
+    """Keep the chosen candidate and completed fits on the host for final grading."""
+
+    summary: dict[str, object]
+    candidates: dict[str, CandidateFit]
+    settings: dict[str, object]
 
 
 class SearchController:
@@ -22,8 +32,8 @@ class SearchController:
 
     def __init__(
         self,
-        evidence: Path,
-        output: Path,
+        conditioning: NDArray[np.float64],
+        validation: NDArray[np.float64],
         case: PressureCase,
         realizations: int,
         seed: int,
@@ -31,9 +41,8 @@ class SearchController:
         max_model_calls: int,
     ) -> None:
         self.case = case
-        self.conditioning = load_observations(evidence, case, Phase.CONDITIONING)
-        self.validation = load_observations(evidence, case, Phase.VALIDATION)
-        self.output = output
+        self.conditioning = conditioning
+        self.validation = validation
         self.realizations = realizations
         self.seed = seed
         self.max_model_calls = max_model_calls
@@ -42,11 +51,9 @@ class SearchController:
         self.max_evaluations = max_evaluations
         self.adequacy_threshold_pa = 2 * self.case.observation_std_pa
         self.model = PressureModel(self.case)
-        self._evaluations: dict[str, dict[str, object]] = {}
+        self._evaluations: dict[str, tuple[CandidateFit, str]] = {}
         self._model_calls: list[dict[str, str]] = []
-        self._outcome: str | None = None
-        self._reason: str | None = None
-        output.mkdir(parents=True, exist_ok=False)
+        self._selection: FrozenSelection | None = None
         logger.info(
             "Search budgets: candidates<=%d; simulator calls<=%d (%d per candidate); "
             "model requests<=%d",
@@ -70,6 +77,8 @@ class SearchController:
 
         Proposal rejections are correctable; numerical and host failures propagate unchanged.
         """
+        if self._selection is not None:
+            raise ProposalRejected("search is already closed")
         try:
             proposal = parse_proposal(specification)
             hypothesis = build_hypothesis(proposal, self.case)
@@ -104,7 +113,7 @@ class SearchController:
                     rationale=reason,
                 )
             )
-            return self.public_evaluation(existing)
+            return self.public_evaluation(identifier)
         count = len(self._evaluations)
         title = "NEW HYPOTHESIS"
         if count == 0:
@@ -121,27 +130,17 @@ class SearchController:
             )
         )
         executor = LocalExecutor(self.model, self.planned_calls)
-        logger.info(
-            "Candidate started: %s (%s); artifacts=%s",
-            identifier,
-            hypothesis.family.value,
-            self.output / identifier,
-        )
-        result = condition_candidate(
+        fit = condition_candidate(
             hypothesis,
             executor,
             self.conditioning,
             self.validation,
-            self.output / identifier,
+            identifier,
             self.realizations,
             self.seed,
         )
-        self._evaluations[identifier] = {
-            "run_id": identifier,
-            "hypothesis": hypothesis.specification(),
-            "reason": reason,
-            "result": result,
-        }
+        self._evaluations[identifier] = (fit, reason)
+        result = fit.summary
         pressure_check = "PASSED" if self.adequate(result) else "FAILED"
         logger.info(
             ProgressSection(
@@ -157,11 +156,12 @@ class SearchController:
                 ),
             )
         )
-        return self.public_evaluation(self._evaluations[identifier])
+        return self.public_evaluation(identifier)
 
-    def public_evaluation(self, evaluation: dict[str, object]) -> dict[str, object]:
+    def public_evaluation(self, candidate_id: str) -> dict[str, object]:
         """Expose conditioning/validation scores and residuals without protected data."""
-        result = evaluation["result"]
+        fit, reason = self._evaluations[candidate_id]
+        result = fit.summary
         public_result = {
             key: result[key]
             for key in (
@@ -177,9 +177,9 @@ class SearchController:
         public_result["adequacy_gate_passed"] = self.adequate(result)
         return deepcopy(
             {
-                "run_id": evaluation["run_id"],
-                "hypothesis": evaluation["hypothesis"],
-                "reason": evaluation["reason"],
+                "run_id": candidate_id,
+                "hypothesis": fit.hypothesis.specification(),
+                "reason": reason,
                 "result": public_result,
             }
         )
@@ -195,20 +195,20 @@ class SearchController:
             and result["validation"]["rmse_pa"] <= self.adequacy_threshold_pa
         )
 
+    def _charged_simulator_calls(self) -> int:
+        return sum(fit.summary["simulator_calls"] for fit, _ in self._evaluations.values())
+
     def snapshot(self) -> dict[str, object]:
         """Return completed evaluations and spent/remaining budgets."""
         calls = len(self._model_calls)
-        simulator_calls = sum(
-            evaluation["result"]["simulator_calls"] for evaluation in self._evaluations.values()
-        )
+        simulator_calls = self._charged_simulator_calls()
+        selection = self._selection
         return {
             "schema_version": 3,
-            "closed": self._outcome is not None,
-            "outcome": self._outcome,
-            "reason": self._reason,
-            "evaluations": [
-                self.public_evaluation(evaluation) for evaluation in self._evaluations.values()
-            ],
+            "closed": selection is not None,
+            "outcome": selection.summary["outcome"] if selection is not None else None,
+            "reason": selection.summary["reason"] if selection is not None else None,
+            "evaluations": [self.public_evaluation(identifier) for identifier in self._evaluations],
             "remaining_evaluations": self.max_evaluations - len(self._evaluations),
             "remaining_simulator_calls": self.max_simulations - simulator_calls,
             "charged_simulator_calls": simulator_calls,
@@ -274,10 +274,12 @@ class SearchController:
         }
 
     def finish(self, outcome: str, reason: str) -> dict[str, object]:
-        """Freeze search before protected grading and validate adequate claims."""
+        """Freeze completed fits for the grader and return only the proposer-facing state."""
+        if self._selection is not None:
+            raise ValueError("search is already closed")
+        candidates = {identifier: fit for identifier, (fit, _) in self._evaluations.items()}
         records = [
-            {**evaluation["result"], "candidate_id": identifier}
-            for identifier, evaluation in self._evaluations.items()
+            {**fit.summary, "candidate_id": identifier} for identifier, fit in candidates.items()
         ]
         ranked = sorted(records, key=lambda record: record["validation"]["crps_pa"])
         if outcome == "adequate" and not self.adequate(ranked[0]):
@@ -287,10 +289,7 @@ class SearchController:
                 "twice the measurement-noise standard deviation"
             )
         models = dict.fromkeys((call["provider"], call["model"]) for call in self._model_calls)
-        self._outcome, self._reason = outcome, reason
-        state = self.snapshot()
-        selection_path = self.output / "selection.json"
-        selection = {
+        summary = {
             "schema_version": 3,
             "status": "succeeded",
             "outcome": outcome,
@@ -302,30 +301,27 @@ class SearchController:
             "selection_rule": (
                 "lowest validation CRPS among tested hypotheses; adequacy checked separately"
             ),
-            "simulator_calls": state["charged_simulator_calls"],
+            "simulator_calls": self._charged_simulator_calls(),
             "wall_seconds": sum(record.get("wall_seconds", 0) for record in records),
-            "model_calls": state["model_calls"],
+            "model_calls": len(self._model_calls),
             "proposer_models": [
                 {"provider": provider, "model": model} for provider, model in models
             ],
             "proposer_mode": "live_llm",
         }
-        write_json(selection_path, selection)
-        write_json(
-            self.output / "run.json",
-            {
-                "schema_version": 3,
-                "realizations": self.realizations,
-                "seed": self.seed,
-                "max_simulations": self.max_simulations,
-                "max_evaluations": self.max_evaluations,
-                "max_model_calls": self.max_model_calls,
-                "adequacy_rule": (
-                    "conditioning and validation RMSE <= 2 observation standard deviations"
-                ),
-                "mode": "hypothesis_search",
-            },
-        )
+        settings = {
+            "schema_version": 3,
+            "realizations": self.realizations,
+            "seed": self.seed,
+            "max_simulations": self.max_simulations,
+            "max_evaluations": self.max_evaluations,
+            "max_model_calls": self.max_model_calls,
+            "adequacy_rule": (
+                "conditioning and validation RMSE <= 2 observation standard deviations"
+            ),
+            "mode": "hypothesis_search",
+        }
+        self._selection = FrozenSelection(summary, candidates, settings)
         logger.info(
             ProgressSection(
                 "SEARCH DECISION",
@@ -349,10 +345,16 @@ class SearchController:
             )
         logger.info(
             "Search usage: model requests=%d/%d; charged simulator calls=%d/%d",
-            state["model_calls"],
+            summary["model_calls"],
             self.max_model_calls,
-            state["charged_simulator_calls"],
+            summary["simulator_calls"],
             self.max_simulations,
         )
-        logger.info("Frozen ranking saved: %s", selection_path)
-        return state
+        return self.snapshot()
+
+    @property
+    def selection(self) -> FrozenSelection:
+        """Expose the frozen selection to the experiment driver after search ends."""
+        if self._selection is None:
+            raise RuntimeError("search has not closed")
+        return self._selection
