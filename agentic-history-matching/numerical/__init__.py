@@ -1,1 +1,1 @@
-"""Build permeability maps, simulate pressure, score predictions, and plot final comparisons."""
+"""Simulate pressure and score predictions for both experiments."""

@@ -7,21 +7,19 @@ import numpy as np
 from numpy.typing import NDArray
 
 from controller.progress import logger
-from controller.search import FrozenSelection
-from numerical.evaluation import (
-    parameter_summary,
-    predictive_scores,
-)
-from numerical.geology import (
+from fixed_wells.geology import (
     BandGeometry,
     Family,
     band_cells,
     encode_parameters,
+    parameter_summary,
     permeability_field,
 )
+from fixed_wells.pressure_case import Phase, PressureCase
+from fixed_wells.report import CandidateDiagnostics, diagnostic_pngs
+from fixed_wells.search import FrozenSelection
+from numerical.evaluation import predictive_scores
 from numerical.pressure import PressureModel, Simulation
-from numerical.report import CandidateDiagnostics, diagnostic_pngs
-from pressure_case import Phase, PressureCase
 
 
 @dataclass(frozen=True)
