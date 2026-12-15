@@ -29,7 +29,14 @@ class BandProposal(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
     width_fraction: float = Field(gt=0, le=MAX_BAND_WIDTH)
 
 
-_PROPOSAL_ADAPTER = TypeAdapter(HomogeneousProposal | BandProposal)
+type Proposal = HomogeneousProposal | BandProposal
+
+_PROPOSAL_ADAPTER: TypeAdapter[Proposal] = TypeAdapter(Proposal)
+
+
+def parse_proposal(specification: object) -> Proposal:
+    """Validate the schema and return the corresponding proposal model."""
+    return _PROPOSAL_ADAPTER.validate_python(specification)
 
 
 @dataclass(frozen=True)
@@ -66,16 +73,8 @@ class Hypothesis:
         return "h_" + hashlib.sha256(encoded).hexdigest()[:24]
 
 
-def parse_hypothesis(value: object, case: PressureCase) -> Hypothesis:
-    """Validate a proposed hypothesis.
-
-    Parameters
-    ----------
-    value : object
-        Submitted proposal. Code, unsupported fields, and invalid band
-        geometry are rejected.
-    """
-    proposal = _PROPOSAL_ADAPTER.validate_python(value)
+def build_hypothesis(proposal: Proposal, case: PressureCase) -> Hypothesis:
+    """Build a hypothesis and validate any band geometry against the case."""
     if isinstance(proposal, HomogeneousProposal):
         return Hypothesis(Family.HOMOGENEOUS)
     geometry = BandGeometry(

@@ -2,7 +2,8 @@
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Literal, TextIO
+from io import StringIO
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import AfterValidator, Field, StrictStr
@@ -28,9 +29,9 @@ from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
-from controller.hypotheses import BandProposal, HomogeneousProposal
+from controller.hypotheses import BandProposal
 from controller.progress import logger
-from controller.search import ProposalRejected, SearchController
+from controller.search import FrozenSelection, ProposalRejected, SearchController
 
 SYSTEM_PROMPT = """You propose geological hypotheses for a pressure-diffusion inverse problem.
 Permeability measures how easily fluid flows; the initial hypothesis is homogeneous, with the same permeability in every cell.
@@ -43,7 +44,7 @@ You receive validation scores, not their raw readings. Protected final observati
 A signed residual is (mean simulated pressure - measured pressure) / measurement-noise standard deviation.
 Positive residuals indicate overprediction; negative residuals indicate underprediction. Pressure changes use bar; permeability summaries use mD.
 Use observations, known controls, and signed residuals to explain mismatches before proposing a revision.
-The reviewed hypothesis grammar permits homogeneous permeability or one low-permeability band.
+The controller evaluates the homogeneous baseline before you are called. Each new proposal describes one low-permeability band.
 Propose orientation, center_fraction, and width_fraction. Vertical bands span all y; horizontal bands span all x.
 Center and width are domain fractions along x for vertical bands or y for horizontal bands. Follow width bounds and geometry_rule.
 Geometry stays fixed during conditioning. The controller samples an ensemble from fixed priors and runs equal-inflation
@@ -72,22 +73,17 @@ type Reason = Annotated[StrictStr, Field(min_length=1), AfterValidator(_nonempty
 @dataclass
 class _ProposerDependencies:
     search: SearchController
-    transcript: TextIO
+    transcript: StringIO
     turns: int = 0
     model_call_id: str = ""
     action: ToolCallPart | None = None
 
 
-def run_agent_search(search: SearchController, model: str) -> None:
-    """Evaluate the baseline, then run bounded model turns and evaluations sequentially."""
+def run_agent_search(search: SearchController, model: str) -> tuple[FrozenSelection, str]:
+    """Evaluate the baseline and return the frozen selection and audit transcript to the host."""
     search.evaluate({"kind": "homogeneous"}, "Predeclared initial homogeneous hypothesis")
-    directory = search.output / "proposer"
-    directory.mkdir(exist_ok=False)
     stop_reason, stop_detail = "finished", "Model froze the search decision"
-    with (
-        (directory / "messages.jsonl").open("x", encoding="utf-8") as transcript,
-        capture_run_messages() as history,
-    ):
+    with StringIO() as transcript, capture_run_messages() as history:
         deps = _ProposerDependencies(search, transcript)
         try:
             agent = Agent[_ProposerDependencies, dict[str, object]](
@@ -153,15 +149,16 @@ def run_agent_search(search: SearchController, model: str) -> None:
             raise RuntimeError(
                 "Model returned invalid output; raw provider error omitted"
             ) from None
-        finally:
-            _record(transcript, "messages", messages=_audit_messages(history))
+        _record(transcript, "messages", messages=_audit_messages(history))
         snapshot = search.snapshot()
         if not snapshot["closed"]:
             snapshot = search.finish("uncertain", "Host stopped at its model-request limit")
         _record(transcript, "stop", reason=stop_reason, detail=stop_detail)
         _record(transcript, "search", search=snapshot)
+        audit_log = transcript.getvalue()
     if stop_reason != "finished":
         logger.warning("Proposer stopped: %s", stop_detail)
+    return search.selection, audit_log
 
 
 def _model_settings(ctx: RunContext[_ProposerDependencies]) -> ModelSettings:
@@ -272,13 +269,13 @@ async def _record_response(
 # Intentionally async to avoid Pydantic AI's worker-thread dispatch.
 async def evaluate_hypothesis(
     ctx: RunContext[_ProposerDependencies],
-    hypothesis: HomogeneousProposal | BandProposal,
+    hypothesis: BandProposal,
     reason: Reason,
 ) -> dict[str, object]:
     """Validate and evaluate one hypothesis inline before the next model request."""
     _check_action(ctx)
     try:
-        return ctx.deps.search.evaluate(hypothesis.model_dump(), reason)
+        return ctx.deps.search.evaluate(hypothesis, reason)
     except ProposalRejected as error:
         raise ModelRetry(str(error)) from None
 
@@ -350,8 +347,7 @@ def _audit_messages(messages: list[ModelMessage]) -> object:
     )
 
 
-def _record(transcript: TextIO, event: str, **fields: object) -> None:
+def _record(transcript: StringIO, event: str, **fields: object) -> None:
     transcript.write(
         json.dumps({"schema_version": 3, "event": event, **fields}, allow_nan=False) + "\n"
     )
-    transcript.flush()

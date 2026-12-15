@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from time import perf_counter
 
+from controller.artifacts import export_run
 from controller.config import load_config
 from controller.experiment import evaluate_selection, prepare_case
 from controller.progress import ProgressSection, logger, terminal_progress
@@ -21,10 +22,9 @@ def main() -> None:
         epilog=(
             "LLM proposes model structures; ES-MDA fits permeability parameters. "
             "Truth and final observations are withheld during search. "
-            "Output must not already exist; choose another path or delete it manually. "
             "Live requests may incur provider charges. "
-            "Progress and a short final summary are written to stderr; "
-            "the full JSON report is saved under output/protected/evaluation/report.json."
+            "Progress and a short final summary are written to stderr. "
+            "Set output in the YAML to export artifacts to a new directory."
         ),
     )
     parser.add_argument(
@@ -39,7 +39,7 @@ def main() -> None:
         logger.info("Loading config: %s", args.config)
         config = load_config(args.config)
         output = config.output
-        if output.exists():
+        if output is not None and output.exists():
             raise FileExistsError(
                 f"output already exists: {output}; choose a different output path "
                 "or delete it manually before running"
@@ -49,17 +49,15 @@ def main() -> None:
             config.model,
             config.realizations,
             config.seed,
-            output,
+            output if output is not None else "disabled",
         )
         logger.info("Preparing synthetic observations; truth and final readings stay protected")
         case = PressureCase()
-        evidence, protected = prepare_case(output, case)
-        search = output / "search"
-        logger.info("Preparation complete: evidence=%s; protected=%s", evidence, protected)
+        evidence, protected = prepare_case(case)
         logger.info("Search started: fit the homogeneous baseline, then request LLM proposals")
         search_controller = SearchController(
-            evidence,
-            search,
+            evidence.conditioning_pa,
+            evidence.validation_pa,
             case=case,
             realizations=config.realizations,
             seed=config.seed,
@@ -67,19 +65,28 @@ def main() -> None:
             max_model_calls=config.max_model_calls,
         )
         logger.info("Starting agent-guided history-matching search")
-        run_agent_search(search_controller, config.model)
-        logger.info(
-            "Protected evaluation started: reading frozen selection at %s",
-            search / "selection.json",
-        )
-        evaluation = protected / "evaluation"
-        report = evaluate_selection(evidence, protected, search, evaluation, case=case)
-        logger.info("Protected evaluation complete")
-        _log_summary(report, evaluation, perf_counter() - started)
+        selection, transcript = run_agent_search(search_controller, config.model)
+        report, images = evaluate_selection(evidence, protected, selection, case)
+        exports = ()
+        if output is not None:
+            logger.info("Exporting run artifacts: %s", output)
+            exports = export_run(
+                output,
+                case=case,
+                evidence=evidence,
+                protected=protected,
+                selection=selection,
+                transcript=transcript,
+                report=report,
+                images=images,
+            )
+        _log_summary(report, perf_counter() - started, exports)
 
 
-def _log_summary(report: dict[str, object], evaluation: Path, elapsed_seconds: float) -> None:
-    """Summarize the frozen selection without dumping the saved machine-readable report."""
+def _log_summary(
+    report: dict[str, object], elapsed_seconds: float, exports: tuple[Path, ...]
+) -> None:
+    """Summarize the frozen selection and list any exported report files."""
     selected = next(
         candidate
         for candidate in report["candidates"]
@@ -108,8 +115,7 @@ def _log_summary(report: dict[str, object], evaluation: Path, elapsed_seconds: f
                 f"Resources: {report['model_calls']} LLM requests; "
                 f"{report['simulator_calls']} simulator calls",
                 f"Run complete in {elapsed_seconds:.2f}s",
-                f"Report: {evaluation / 'report.json'}",
-                *(f"Diagnostics: {evaluation / name}" for name in report["diagnostic_files"]),
+                *(f"Saved: {path}" for path in exports),
             ),
         )
     )

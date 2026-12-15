@@ -4,17 +4,16 @@ ES-MDA (Ensemble Smoother with Multiple Data Assimilation) fits the parameters u
 conditioning residuals and sampled observation-error perturbations.
 """
 
+from dataclasses import dataclass
 from itertools import pairwise
-from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 from iterative_ensemble_smoother import ESMDA
 from numpy.typing import NDArray
 
-from controller.artifacts import write_arrays, write_json
 from controller.hypotheses import Hypothesis
-from controller.local import LocalExecutor, realization_ids
+from controller.local import LocalExecutor
 from controller.progress import logger
 from numerical.evaluation import (
     conditioning_rmse,
@@ -22,10 +21,22 @@ from numerical.evaluation import (
     predictive_ensemble,
     predictive_scores,
 )
-from numerical.geology import parameter_names, prior_specification, sample_prior
+from numerical.geology import prior_specification, sample_prior
 from pressure_case import Phase, PressureCase
 
 NUMBER_OF_ITERATIONS = 4
+
+
+@dataclass(frozen=True)
+class CandidateFit:
+    """Keep a completed fit and its forecasts for grading after selection."""
+
+    hypothesis: Hypothesis
+    settings: dict[str, object]
+    summary: dict[str, object]
+    parameters: NDArray[np.float64]
+    responses_pa: NDArray[np.float64]
+    predictions_pa: NDArray[np.float64]
 
 
 def condition_candidate(
@@ -33,10 +44,10 @@ def condition_candidate(
     executor: LocalExecutor,
     conditioning: NDArray[np.float64],
     validation: NDArray[np.float64],
-    directory: Path,
+    candidate_id: str,
     realizations: int,
     seed: int,
-) -> dict[str, object]:
+) -> CandidateFit:
     """Condition one hypothesis with ES-MDA updates, then forecast and validate.
 
     Parameters
@@ -45,21 +56,15 @@ def condition_candidate(
         Hypothesis with fixed geometry.
     conditioning : numpy.ndarray
         The only observations used in the ES-MDA updates.
-
-    Notes
-    -----
-    The final ``posterior.npz`` stores realization IDs, fitted parameters, and
-    deterministic and noisy forecasts.
     """
     case = executor.model.case
     family = hypothesis.family
     logger.info(
-        "%s: sampling initial parameter ensemble (%d realizations)", directory.name, realizations
+        "%s: sampling initial parameter ensemble (%d realizations)", candidate_id, realizations
     )
     prior_rng = np.random.default_rng(np.random.SeedSequence([seed, 0]))
     update_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
     parameters = sample_prior(family, realizations, prior_rng)
-    names = np.array(parameter_names(family))
     smoother = ESMDA(
         covariance=np.full_like(conditioning, case.observation_std_pa**2),
         observations=conditioning,
@@ -68,30 +73,27 @@ def condition_candidate(
     )
     calls_before = executor.simulations
     started = perf_counter()
-    write_json(
-        directory / "candidate.json",
-        {
-            **prior_specification(family),
-            "case": case.settings(),
-            "hypothesis": hypothesis.specification(),
-            "realizations": realizations,
-            "prior_seed": [seed, 0],
-            "update_seed": [seed, 1],
-            "prior_rng_state_after": prior_rng.bit_generator.state,
-            "algorithm": "ES-MDA",
-            "inflation": smoother.alpha.tolist(),
-            "truncation": 1.0,
-            "localization": None,
-            "failed_realization_policy": (
-                "abort experiment; do not drop, retry, or zero-fill realizations"
-            ),
-        },
-    )
+    settings = {
+        **prior_specification(family),
+        "case": case.settings(),
+        "hypothesis": hypothesis.specification(),
+        "realizations": realizations,
+        "prior_seed": [seed, 0],
+        "update_seed": [seed, 1],
+        "prior_rng_state_after": prior_rng.bit_generator.state,
+        "algorithm": "ES-MDA",
+        "inflation": smoother.alpha.tolist(),
+        "truncation": 1.0,
+        "localization": None,
+        "failed_realization_policy": (
+            "abort experiment; do not drop, retry, or zero-fill realizations"
+        ),
+    }
     history: list[float] = []
     updates = smoother.num_assimilations()
     for step in range(updates):
         stage = f"fitting update {step + 1}/{updates}"
-        logger.info("%s: %s; simulating conditioning responses", directory.name, stage)
+        logger.info("%s: %s; simulating conditioning responses", candidate_id, stage)
         responses = executor.batch(
             family, parameters, case.conditioning_end_step, hypothesis.geometry
         )
@@ -99,7 +101,7 @@ def condition_candidate(
         perturbations = update_rng.normal(0, case.observation_std_pa, size=responses.shape)
         logger.info(
             "%s: %s; updating parameters; pre-update conditioning RMSE=%.2f Pa",
-            directory.name,
+            candidate_id,
             stage,
             history[-1],
         )
@@ -107,26 +109,17 @@ def condition_candidate(
             Y=responses, truncation=1.0, observation_perturbations=perturbations
         )
         parameters = smoother.assimilate_batch(X=parameters)
-        logger.info("%s: %s complete", directory.name, stage)
+        logger.info("%s: %s complete", candidate_id, stage)
     logger.info(
         "%s: forecasting full history (%d time steps, %d realizations)",
-        directory.name,
+        candidate_id,
         case.total_steps,
         realizations,
     )
     responses = executor.batch(family, parameters, case.total_steps, hypothesis.geometry)
     predictive_rng = np.random.default_rng(np.random.SeedSequence([seed, 2]))
     predictions = predictive_ensemble(responses, case.observation_std_pa, predictive_rng)
-    write_arrays(
-        directory / "posterior.npz",
-        parameters=parameters,
-        responses_pa=responses,
-        predictions_pa=predictions,
-        realization_ids=realization_ids(realizations),
-        parameter_names=names,
-        observation_ids=case.observation_ids,
-    )
-    logger.info("%s: forecast saved; scoring validation observations", directory.name)
+    logger.info("%s: forecast complete; scoring validation observations", candidate_id)
     record = {
         "family": family.value,
         "hypothesis": hypothesis.specification(),
@@ -145,9 +138,14 @@ def condition_candidate(
     record["simulator_calls"] = executor.simulations - calls_before
     record["wall_seconds"] = perf_counter() - started
     record["max_balance_error_m3"] = executor.max_balance_error_m3
-    write_json(directory / "result.json", record)
-    logger.info("%s: result saved to %s", directory.name, directory / "result.json")
-    return record
+    return CandidateFit(
+        hypothesis=hypothesis,
+        settings=settings,
+        summary=record,
+        parameters=parameters,
+        responses_pa=responses,
+        predictions_pa=predictions,
+    )
 
 
 def residual_diagnostics(
