@@ -8,8 +8,8 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field, TypeAdapter
 
-from numerical.geology import BandGeometry, Family, band_cells
-from pressure_case import PressureCase
+from fixed_wells.geology import BandGeometry, Family, band_cells
+from fixed_wells.pressure_case import PressureCase
 
 MAX_BAND_WIDTH = 0.5
 
@@ -32,11 +32,6 @@ class BandProposal(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
 type Proposal = HomogeneousProposal | BandProposal
 
 _PROPOSAL_ADAPTER: TypeAdapter[Proposal] = TypeAdapter(Proposal)
-
-
-def parse_proposal(specification: object) -> Proposal:
-    """Validate the schema and return the corresponding proposal model."""
-    return _PROPOSAL_ADAPTER.validate_python(specification)
 
 
 @dataclass(frozen=True)
@@ -73,8 +68,9 @@ class Hypothesis:
         return "h_" + hashlib.sha256(encoded).hexdigest()[:24]
 
 
-def build_hypothesis(proposal: Proposal, case: PressureCase) -> Hypothesis:
-    """Build a hypothesis and validate any band geometry against the case."""
+def build_hypothesis(specification: object, case: PressureCase) -> Hypothesis:
+    """Validate the specification and check band geometry against the case."""
+    proposal = _PROPOSAL_ADAPTER.validate_python(specification)
     if isinstance(proposal, HomogeneousProposal):
         return Hypothesis(Family.HOMOGENEOUS)
     geometry = BandGeometry(

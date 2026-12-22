@@ -1,9 +1,9 @@
 """Score predictive ensembles independently of conditioning and summarize posterior parameters."""
 
+from collections.abc import Mapping
+
 import numpy as np
 from numpy.typing import NDArray
-
-from numerical.geology import Family, decode_parameters
 
 
 def predictive_ensemble(
@@ -22,6 +22,8 @@ def predictive_scores(
     ----------
     predictions_pa : numpy.ndarray
         Predictions with observation rows and realization columns.
+    observations_pa : numpy.ndarray
+        Observations in the same row order.
 
     Returns
     -------
@@ -31,8 +33,11 @@ def predictive_scores(
 
     Notes
     -----
-    CRPS (continuous ranked probability score) scores the ensemble, not just its
-    mean. Intervals use the 5th and 95th percentiles.
+    CRPS (continuous ranked probability score) is evaluated as a loss on the
+    empirical ensemble; see Gneiting and Raftery (2007), Eq. (21):
+    https://doi.org/10.1198/016214506000001437
+    See also Hersbach (2000), Section 4b, for computing CRPS from ordered members.
+    Intervals use the 5th and 95th percentiles.
     """
     realizations = predictions_pa.shape[1]
     ordered = np.sort(predictions_pa, axis=1)
@@ -57,31 +62,10 @@ def conditioning_rmse(
     return float(np.sqrt(np.mean((responses_pa.mean(axis=1) - observations_pa) ** 2)))
 
 
-def parameter_summary(
-    family: Family, parameters: NDArray[np.float64]
+def summarize_parameters(
+    rows: Mapping[str, NDArray[np.float64]],
 ) -> dict[str, dict[str, float]]:
-    """Summarize the posterior in physical units.
-
-    Parameters
-    ----------
-    parameters : numpy.ndarray
-        Posterior parameters.
-
-    Returns
-    -------
-    dict
-        Parameter summaries, including joint band permeability.
-
-    Notes
-    -----
-    Band permeability is computed per realization before summarizing to
-    preserve parameter dependence.
-    """
-    physical = decode_parameters(family, parameters)
-    rows = {"background_md": physical[0]}
-    if family != Family.HOMOGENEOUS:
-        rows["band_ratio"] = physical[1]
-        rows["band_md"] = physical[0] * physical[1]
+    """Summarize each fitted parameter across realizations."""
     return {
         name: {
             "mean": float(values.mean()),
